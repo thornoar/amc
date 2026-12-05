@@ -13,7 +13,6 @@ assembleRN (Dbl v) = placeString 0 0 (show v)
 assembleRN PI = placeString 0 0 "π"
 assembleRN E = [(0,0,'e')]
 assembleRN GAMMA = placeString 0 0 "γ"
-assembleRN LN2 = placeString 0 0 "ln(2)"
 
 addParensFor :: Int -> Object REX -> [Symbol] -> [Symbol]
 addParensFor p (RSum _ _)

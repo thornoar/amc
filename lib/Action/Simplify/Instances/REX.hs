@@ -9,7 +9,7 @@ import Data.Ord (comparing)
 -- | Simplify a real expression in canonical order.
 --
 -- Numeric constants (@In@ and @Dbl@) are evaluated as usual, but the
--- symbolic constants @PI@, @E@, @GAMMA@ and @LN2@ are treated like variables,
+-- symbolic constants @PI@, @E@, and @GAMMA@ are treated like variables,
 -- so that e.g. @pi + pi@ becomes @2*pi@ rather than a decimal approximation.
 simplifyResult :: Object REX -> Result (Object REX)
 simplifyResult = preEval <=< rearrange
@@ -136,7 +136,6 @@ constName :: RealNumber -> String
 constName PI = "pi"
 constName E = "e"
 constName GAMMA = "gamma"
-constName LN2 = "ln2"
 constName _ = ""
 
 -- | Split a summand into its numeric coefficient and its remaining base.

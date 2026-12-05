@@ -4,7 +4,7 @@
 module Object.RealNumber where
 -- import Data.Ratio ((%))
 
-data RealNumber = In Integer | Dbl Double | PI | E | GAMMA | LN2
+data RealNumber = In Integer | Dbl Double | PI | E | GAMMA
   deriving (Eq, Read, Show)
 
 data BuiltinFunction = Exp | Ln | Sin | Cos | Tan | Cot
@@ -17,7 +17,6 @@ constToDouble (Dbl value) = value
 constToDouble PI = 3.141592653589793238462643383279502884
 constToDouble E = 2.718281828459045235360287471352662498
 constToDouble GAMMA = 0.577215664901532860606512090082402431
-constToDouble LN2 = 0.693147180559945309417232121458176568
 
 cacheRN :: RealNumber -> String
 cacheRN (In v) = show v
@@ -25,7 +24,6 @@ cacheRN (Dbl v) = show v
 cacheRN PI = "pi"
 cacheRN E = "e"
 cacheRN GAMMA = "gamma"
-cacheRN LN2 = "ln(2)"
 
 cacheBF :: BuiltinFunction -> String
 cacheBF Exp = "exp"
