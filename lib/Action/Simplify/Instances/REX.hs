@@ -69,6 +69,8 @@ logRN base x
   | constToDouble base <= 0 = Error "logarithm base must be positive"
   | constToDouble base == 1 = Error "logarithm base must not be one"
   | constToDouble x <= 0 = Error "logarithm argument must be positive"
+  | isOneRN x = Content (In 0)
+  | x == base = Content (In 1)
   | otherwise = Content (Dbl (logBase (constToDouble base) (constToDouble x)))
 
 applyRN :: BuiltinFunction -> RealNumber -> Result RealNumber
@@ -91,6 +93,16 @@ isZeroObj _ = False
 isOneObj :: Object REX -> Bool
 isOneObj (RConst c) = isOneRN c
 isOneObj _ = False
+
+isMinusOneObj :: Object REX -> Bool
+isMinusOneObj (RConst c) = isMinusOneRN c
+isMinusOneObj _ = False
+
+-- | Check that a logarithm base is not a known invalid numeric constant.
+isValidLogBase :: Object REX -> Bool
+isValidLogBase (RConst c)
+  | isNumericRN c = constToDouble c > 0 && constToDouble c /= 1
+isValidLogBase _ = True
 
 -- | Put an expression into a canonical order: sums and products are
 -- right-associated and their operands are sorted by 'operandKey'.
@@ -119,6 +131,26 @@ summands e = (: []) <$> simplifyResult e
 factors :: Object REX -> Result [Object REX]
 factors (RProd e1 e2) = (++) <$> factors e1 <*> factors e2
 factors e = (: []) <$> simplifyResult e
+
+-- | Flatten an already simplified product into its factors.
+productFactors :: Object REX -> [Object REX]
+productFactors (RProd e1 e2) = productFactors e1 ++ productFactors e2
+productFactors e = [e]
+
+-- | Cancel matching factors from a numerator and a denominator.
+cancelFactors :: [Object REX] -> [Object REX] -> ([Object REX], [Object REX])
+cancelFactors [] ds = ([], ds)
+cancelFactors ns [] = (ns, [])
+cancelFactors (n : ns) ds = case removeFirst n ds of
+  Just ds' -> cancelFactors ns ds'
+  Nothing ->
+    let (ns', ds') = cancelFactors ns ds
+     in (n : ns', ds')
+  where
+    removeFirst _ [] = Nothing
+    removeFirst x (y : ys)
+      | x == y = Just ys
+      | otherwise = (y :) <$> removeFirst x ys
 
 -- | Sort key placing numeric constants first, then variables and symbolic
 -- constants (by name, then by exponent), then everything else.
@@ -198,11 +230,26 @@ preEval (RDiv e1 e2) = do
     (RConst c1, RConst c2)
       | isNumericRN c1 && isNumericRN c2 -> RConst <$> divRN c1 c2
     _ | isZeroObj f2 -> Error "division by zero"
+    _ | isOneObj f2 -> Content f1
+    _ | isMinusOneObj f2 -> Content (negateProd f1)
+    _ | isZeroObj f1 -> Content (RConst (In 0))
+    (RNeg a, RNeg b) -> preEval (RDiv a b)
+    (a, RNeg b) -> preEval (RDiv (RNeg a) b)
     _ | f1 == f2 -> Content (RConst (In 1))
-    _ -> case (splitPow f1, splitPow f2) of
-      ((b1, p1), (b2, p2))
-        | b1 == b2 -> preEval (RPow b1 (RSum p1 (RNeg p2)))
-      _ -> Content (RDiv f1 f2)
+    _ ->
+      let ns = productFactors f1
+          ds = productFactors f2
+          (ns', ds') = cancelFactors ns ds
+       in if length ns' < length ns
+            then case (ns', ds') of
+              ([], []) -> Content (RConst (In 1))
+              ([], _) -> preEval (RInv (productOf ds'))
+              (_, []) -> Content (productOf ns')
+              _ -> preEval (RDiv (productOf ns') (productOf ds'))
+            else case (splitPow f1, splitPow f2) of
+              ((b1, p1), (b2, p2))
+                | b1 == b2 -> preEval (RPow b1 (RSum p1 (RNeg p2)))
+              _ -> Content (RDiv f1 f2)
 preEval (RInv e) = preEval (RDiv (RConst (In 1)) e)
 preEval (RLog e1 e2) = do
   f1 <- preEval e1
@@ -210,19 +257,31 @@ preEval (RLog e1 e2) = do
   case (f1, f2) of
     (RConst c1, RConst c2)
       | isNumericRN c1 && isNumericRN c2 -> RConst <$> logRN c1 c2
-    _ -> Content (RLog f1 f2)
+    _ | not (isValidLogBase f1) -> Content (RLog f1 f2)
+    _ | isOneObj f2 -> Content (RConst (In 0))
+    _ | f1 == f2 -> Content (RConst (In 1))
+    _ -> case splitPow f2 of
+      (b, p) | b == f1 -> Content p
+      _ -> Content (RLog f1 f2)
 preEval (RPow e1 e2) = do
   f1 <- preEval e1
   f2 <- preEval e2
   case (f1, f2) of
     (RConst c1, RConst c2)
       | isNumericRN c1 && isNumericRN c2 -> RConst <$> powRN c1 c2
+    (RConst c, _) | isOneRN c -> Content (RConst (In 1))
     (_, RConst c) | isZeroRN c -> Content (RConst (In 1))
     (_, RConst c) | isOneRN c -> Content f1
+    (RConst b, RApp Ln x) | b == E -> Content x
     (RPow b p, _) -> preEval (RPow b (RProd p f2))
     _ -> Content (RPow f1 f2)
 preEval (RApp fun e) = preEval e >>= \e' -> case e' of
+  RConst E | fun == Ln -> Content (RConst (In 1))
+  RConst c | fun == Ln && isOneRN c -> Content (RConst (In 0))
   RConst c | isNumericRN c -> RConst <$> applyRN fun c
+  RPow (RConst b) p | fun == Ln && b == E -> Content p
+  RApp Exp x | fun == Ln -> Content x
+  RApp Ln x | fun == Exp -> Content x
   _ -> Content (RApp fun e')
 
 -- | Take two summands and combine them as appropriate.
@@ -236,9 +295,12 @@ combineSum e1 e2
     (c1, b1) = splitCoeff e1
     (c2, b2) = splitCoeff e2
 
--- | Split a factor into its base and exponent (a bare factor has exponent 1).
+-- | Split a factor into its base and exponent. A bare factor has exponent 1,
+-- while a reciprocal has exponent -1.
 splitPow :: Object REX -> (Object REX, Object REX)
 splitPow (RPow b e) = (b, e)
+splitPow (RInv b) = (b, RConst (In (-1)))
+splitPow (RDiv a b) | isOneObj a = (b, RConst (In (-1)))
 splitPow e = (e, RConst (In 1))
 
 -- | Build a power, dropping the trivial exponents 0 and 1.

@@ -33,6 +33,26 @@ factors :: Object IEX -> [Object IEX]
 factors (IProd e1 e2) = factors e1 ++ factors e2
 factors e = [simplify e]
 
+-- | Flatten an already simplified product into its factors.
+productFactors :: Object IEX -> [Object IEX]
+productFactors (IProd e1 e2) = productFactors e1 ++ productFactors e2
+productFactors e = [e]
+
+-- | Cancel matching factors from a numerator and a denominator.
+cancelFactors :: [Object IEX] -> [Object IEX] -> ([Object IEX], [Object IEX])
+cancelFactors [] ds = ([], ds)
+cancelFactors ns [] = (ns, [])
+cancelFactors (n : ns) ds = case removeFirst n ds of
+  Just ds' -> cancelFactors ns ds'
+  Nothing ->
+    let (ns', ds') = cancelFactors ns ds
+     in (n : ns', ds')
+  where
+    removeFirst _ [] = Nothing
+    removeFirst x (y : ys)
+      | x == y = Just ys
+      | otherwise = (y :) <$> removeFirst x ys
+
 -- | Sort key placing constants first, then variable powers (by variable name,
 -- then by exponent), then everything else. The coefficient of a term is
 -- ignored, so that like terms (e.g. @x@ and @4*x@) end up next to each other.
@@ -59,6 +79,14 @@ productOf es = case filter (/= IConst 1) es of
   [] -> IConst 1
   fs -> foldr1 IProd fs
 
+-- | Build a coefficient times a base, dropping trivial cases.
+buildCoeffTerm :: Object IEX -> Integer -> Object IEX
+buildCoeffTerm _ 0 = IConst 0
+buildCoeffTerm b 1 = b
+buildCoeffTerm b (-1) = negateProd b
+buildCoeffTerm b c | b == IConst 1 = IConst c
+buildCoeffTerm b c = IProd (IConst c) b
+
 -- | Simplify an integer expression in canonical order
 preEval :: Object IEX -> Object IEX
 preEval (IConst v) = IConst v
@@ -81,23 +109,71 @@ preEval (IProd e1 e2) = case (preEval e1, preEval e2) of
     g1 -> combineProd g1 f3
   (f1, f2) -> combineProd f1 f2
 preEval (IDiv e1 e2) = case (preEval e1, preEval e2) of
-  (IConst c1, IConst c2) -> IConst (div c1 c2)
-  (f1, f2) -> IDiv f1 f2
+  (IConst c1, IConst c2)
+    | c2 /= 0 -> IConst (div c1 c2)
+  (INeg a, INeg b) -> preEval (IDiv a b)
+  (f1, f2)
+    | f2 == IConst 0 -> IDiv f1 f2
+    | f2 == IConst 1 -> f1
+    | f2 == IConst (-1) -> negateProd f1
+    | f1 == IConst 0 -> IConst 0
+    | f1 == f2 -> IConst 1
+    | otherwise ->
+        let ns = productFactors f1
+            ds = productFactors f2
+            (ns', ds') = cancelFactors ns ds
+         in if length ns' < length ns
+              then case (ns', ds') of
+                ([], []) -> IConst 1
+                ([], _) -> preEval (IDiv (IConst 1) (productOf ds'))
+                (_, []) -> productOf ns'
+                _ -> preEval (IDiv (productOf ns') (productOf ds'))
+              else case (splitPow f1, splitPow f2) of
+                ((b1, p1), (b2, p2))
+                  | b1 == b2 -> case preEval (ISum p1 (INeg p2)) of
+                      IConst n
+                        | n >= 0 -> buildPow b1 (IConst n)
+                        | otherwise ->
+                            preEval (IDiv (IConst 1) (buildPow b1 (IConst (negate n))))
+                      _ -> IDiv f1 f2
+                _ -> IDiv f1 f2
 preEval (IMod e1 e2) = case (preEval e1, preEval e2) of
-  (IConst c1, IConst c2) -> IConst (mod c1 c2)
-  (f1, f2) -> IMod f1 f2
+  (IConst c1, IConst c2)
+    | c2 /= 0 -> IConst (mod c1 c2)
+  (f1, f2)
+    | f2 == IConst 0 -> IMod f1 f2
+    | f2 == IConst 1 || f2 == IConst (-1) -> IConst 0
+    | f1 == IConst 0 -> IConst 0
+    | f1 == f2 -> IConst 0
+    | otherwise -> IMod f1 f2
 preEval (IPow e1 e2) = case (preEval e1, preEval e2) of
-  (IConst c1, IConst c2) -> IConst (c1 ^ c2)
+  (IConst c1, IConst c2)
+    | c2 >= 0 -> IConst (c1 ^ c2)
+  (IConst 1, _) -> IConst 1
+  (_, IConst 0) -> IConst 1
+  (f1, IConst 1) -> f1
+  (IPow b p, f2) -> preEval (IPow b (IProd p f2))
   (f1, f2) -> IPow f1 f2
 -- preEval _ = undefined
 
--- Take two summands and combine them as appropriate
+-- Take two summands and combine them as appropriate.
 combineSum :: Object IEX -> Object IEX -> Object IEX
-combineSum (IConst 0) e = e
-combineSum e (IConst 0) = e
-combineSum (IConst c1) (IConst c2) = IConst $ c1 + c2
-combineSum (IConst c) e = ISum (IConst c) e
-combineSum (INeg e1) (INeg e2) = case (e1, e2) of
+combineSum e1 e2
+  | e1 == IConst 0 = e2
+  | e2 == IConst 0 = e1
+  | b1 == b2 = buildCoeffTerm b1 (c1 + c2)
+  | otherwise = combineSumFactors e1 e2
+  where
+    (c1, b1) = splitCoeff e1
+    (c2, b2) = splitCoeff e2
+
+-- | Combine summands with different bases, factoring where possible.
+combineSumFactors :: Object IEX -> Object IEX -> Object IEX
+combineSumFactors (IConst 0) e = e
+combineSumFactors e (IConst 0) = e
+combineSumFactors (IConst c1) (IConst c2) = IConst $ c1 + c2
+combineSumFactors (IConst c) e = ISum (IConst c) e
+combineSumFactors (INeg e1) (INeg e2) = case (e1, e2) of
   (_, IProd f1 f2)
     | e1 == f2 -> preEval $ INeg $ IProd (ISum (IConst 1) f1) f2
   (IProd f1 f2, _)
@@ -105,7 +181,7 @@ combineSum (INeg e1) (INeg e2) = case (e1, e2) of
   _
     | e1 == e2 -> INeg $ IProd (IConst 2) e1
   _ -> ISum (INeg e1) (INeg e2)
-combineSum (INeg e1) e2 = case (e1, e2) of
+combineSumFactors (INeg e1) e2 = case (e1, e2) of
   (_, IProd f1 f2)
     | e1 == f2 -> preEval $ IProd (ISum (IConst (-1)) f1) f2
   (IProd f1 f2, _)
@@ -113,7 +189,7 @@ combineSum (INeg e1) e2 = case (e1, e2) of
   _
     | e1 == e2 -> IConst 0
   _ -> ISum (INeg e1) e2
-combineSum e1 (INeg e2) = case (e1, e2) of
+combineSumFactors e1 (INeg e2) = case (e1, e2) of
   (_, IProd f1 f2)
     | e1 == f2 -> preEval $ IProd (ISum (IConst 1) (INeg f1)) f2
   (IProd f1 f2, _)
@@ -121,7 +197,7 @@ combineSum e1 (INeg e2) = case (e1, e2) of
   _
     | e1 == e2 -> IConst 0
   _ -> ISum e1 (INeg e2)
-combineSum e1 e2 = case (e1, e2) of
+combineSumFactors e1 e2 = case (e1, e2) of
   (_, IProd f1 f2)
     | e1 == f2 -> preEval $ IProd (ISum (IConst 1) f1) f2
   (IProd f1 f2, _)
