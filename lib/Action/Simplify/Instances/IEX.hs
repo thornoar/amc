@@ -87,24 +87,110 @@ buildCoeffTerm b (-1) = negateProd b
 buildCoeffTerm b c | b == IConst 1 = IConst c
 buildCoeffTerm b c = IProd (IConst c) b
 
--- | Remove the first occurrence of an element from a list.
-removeFirstObj :: Eq a => a -> [a] -> Maybe [a]
-removeFirstObj _ [] = Nothing
-removeFirstObj x (y : ys)
-  | x == y = Just ys
-  | otherwise = (y :) <$> removeFirstObj x ys
+-- | Decompose a monomial into a numeric coefficient and base/exponent pairs.
+-- Explicit positive constant exponents are split; anything else is treated
+-- as an atomic factor.
+decomposeMonomial :: Object IEX -> (Integer, [(Object IEX, Integer)])
+decomposeMonomial (IConst c) = (c, [])
+decomposeMonomial (INeg e) =
+  let (c, fs) = decomposeMonomial e
+   in (negate c, fs)
+decomposeMonomial (IProd e1 e2) =
+  let (c1, f1) = decomposeMonomial e1
+      (c2, f2) = decomposeMonomial e2
+   in (c1 * c2, mergeExponents (f1 ++ f2))
+decomposeMonomial (IPow b (IConst n))
+  | n > 0 = (1, [(b, n)])
+decomposeMonomial e = (1, [(e, 1)])
 
--- | Split two factor lists into their common factors and the two remainders.
-commonFactorLists :: [Object IEX] -> [Object IEX] -> ([Object IEX], [Object IEX], [Object IEX])
-commonFactorLists [] ys = ([], [], ys)
-commonFactorLists xs [] = ([], xs, [])
-commonFactorLists (x : xs) ys = case removeFirstObj x ys of
-  Just ys' ->
-    let (cs, xs', ys'') = commonFactorLists xs ys'
-     in (x : cs, xs', ys'')
-  Nothing ->
-    let (cs, xs', ys'') = commonFactorLists xs ys
-     in (cs, x : xs', ys'')
+mergeExponents :: [(Object IEX, Integer)] -> [(Object IEX, Integer)]
+mergeExponents = foldr add []
+  where
+    add (b, n) [] = [(b, n)]
+    add (b, n) ((b', m) : rest)
+      | b == b' = (b', n + m) : rest
+      | otherwise = (b', m) : add (b, n) rest
+
+lookupExponent :: Object IEX -> [(Object IEX, Integer)] -> Integer
+lookupExponent _ [] = 0
+lookupExponent b ((b', n) : rest)
+  | b == b' = n
+  | otherwise = lookupExponent b rest
+
+-- | Check whether a monomial is an exact integer multiple of another.
+monomialDivides :: Object IEX -> Object IEX -> Bool
+monomialDivides num den =
+  let (cn, fn) = decomposeMonomial num
+      (cd, fd) = decomposeMonomial den
+   in cd /= 0
+        && cn `mod` cd == 0
+        && all (\(b, n) -> lookupExponent b fn >= n) fd
+
+buildMonomial :: Integer -> [(Object IEX, Integer)] -> Object IEX
+buildMonomial c fs = buildCoeffTerm (productOf (map (\(b, n) -> buildPow b (IConst n)) fs)) c
+
+removeFactorExponent :: Object IEX -> [(Object IEX, Integer)] -> Maybe (Integer, [(Object IEX, Integer)])
+removeFactorExponent _ [] = Nothing
+removeFactorExponent b ((b', n) : rest)
+  | b == b' = Just (n, rest)
+  | otherwise = do
+      (n', rest') <- removeFactorExponent b rest
+      pure (n', (b', n) : rest')
+
+-- | Cancel matching bases by subtracting their minimum exponents.
+cancelExponents :: [(Object IEX, Integer)] -> [(Object IEX, Integer)] -> ([(Object IEX, Integer)], [(Object IEX, Integer)])
+cancelExponents = go
+  where
+    go [] ys = ([], ys)
+    go xs [] = (xs, [])
+    go ((b, n) : xs) ys = case removeFactorExponent b ys of
+      Nothing ->
+        let (xs', ys') = go xs ys
+         in ((b, n) : xs', ys')
+      Just (m, ys') ->
+        let k = min n m
+            xs' = if n > k then (b, n - k) : xs else xs
+            ys'' = if m > k then (b, m - k) : ys' else ys'
+         in go xs' ys''
+
+-- | Cancel common factors and a common numeric factor from a quotient.
+reduceQuotient :: Object IEX -> Object IEX -> Object IEX
+reduceQuotient n d =
+  let (cn, fn) = decomposeMonomial n
+      (cd, fd) = decomposeMonomial d
+   in if cd == 0
+        then IDiv n d
+        else
+          let g = gcd cn cd
+              (fn', fd') = cancelExponents fn fd
+              n' = buildMonomial (cn `div` g) fn'
+              d' = buildMonomial (cd `div` g) fd'
+           in if g > 1 || fn' /= fn || fd' /= fd
+                then preEval (IDiv n' d')
+                else IDiv n d
+
+-- | Build a base raised to a positive integer exponent.
+buildPowerFactor :: Object IEX -> Integer -> Object IEX
+buildPowerFactor b 1 = b
+buildPowerFactor b n = IPow b (IConst n)
+
+-- | Split two power-factor lists into their common factors and the two
+-- remainders, cancelling each base down to its minimum exponent.
+commonPowerLists :: [(Object IEX, Integer)] -> [(Object IEX, Integer)] -> ([Object IEX], [Object IEX], [Object IEX])
+commonPowerLists = go
+  where
+    go [] ys = ([], [], map (uncurry buildPowerFactor) ys)
+    go xs [] = ([], map (uncurry buildPowerFactor) xs, [])
+    go ((b, n) : xs) ys = case removeFactorExponent b ys of
+      Nothing ->
+        let (cs, r1, r2) = go xs ys
+         in (cs, buildPowerFactor b n : r1, r2)
+      Just (m, ys') ->
+        let k = min n m
+            xrest = if n > k then [buildPowerFactor b (n - k)] else []
+            yrest = if m > k then [buildPowerFactor b (m - k)] else []
+            (cs, r1, r2) = go xs ys'
+         in (buildPowerFactor b k : cs, xrest ++ r1, yrest ++ r2)
 
 -- | Factor a common coefficient or common base out of two unlike summands.
 factorSum :: Integer -> Object IEX -> Integer -> Object IEX -> Maybe (Object IEX)
@@ -116,7 +202,8 @@ factorSum c1 b1 c2 b2
   | coeff == -1 = Just (negateProd (productOf (common ++ [inner])))
   | otherwise = Just (productOf (IConst coeff : common ++ [inner]))
   where
-    (common, r1, r2) = commonFactorLists (productFactors b1) (productFactors b2)
+    (common, r1, r2) =
+      commonPowerLists (snd (decomposeMonomial b1)) (snd (decomposeMonomial b2))
     coeff
       | c1 < 0 && c2 < 0 = negate (gcd c1 c2)
       | otherwise = gcd c1 c2
@@ -172,8 +259,8 @@ preEval (IDiv e1 e2) = case (preEval e1, preEval e2) of
                         | n >= 0 -> buildPow b1 (IConst n)
                         | otherwise ->
                             preEval (IDiv (IConst 1) (buildPow b1 (IConst (negate n))))
-                      _ -> IDiv f1 f2
-                _ -> IDiv f1 f2
+                      _ -> reduceQuotient f1 f2
+                _ -> reduceQuotient f1 f2
 preEval (IMod e1 e2) = case (preEval e1, preEval e2) of
   (IConst c1, IConst c2)
     | c2 /= 0 -> IConst (mod c1 c2)
@@ -183,7 +270,7 @@ preEval (IMod e1 e2) = case (preEval e1, preEval e2) of
     | f2 == IConst 1 || f2 == IConst (-1) -> IConst 0
     | f1 == IConst 0 -> IConst 0
     | f1 == f2 -> IConst 0
-    | f2 `elem` productFactors f1 -> IConst 0
+    | monomialDivides f1 f2 -> IConst 0
     | otherwise -> IMod f1 f2
 preEval (IPow e1 e2) = case (preEval e1, preEval e2) of
   (IConst c1, IConst c2)

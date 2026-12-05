@@ -41,6 +41,11 @@ isMinusOneRN (In (-1)) = True
 isMinusOneRN (Dbl (-1)) = True
 isMinusOneRN _ = False
 
+isTwoRN :: RealNumber -> Bool
+isTwoRN (In 2) = True
+isTwoRN (Dbl 2) = True
+isTwoRN _ = False
+
 isNumericRN :: RealNumber -> Bool
 isNumericRN (In _) = True
 isNumericRN (Dbl _) = True
@@ -204,24 +209,48 @@ buildCoeffTerm b c | isMinusOneRN c = negateProd b
 buildCoeffTerm b c | isOneObj b = RConst c
 buildCoeffTerm b c = RProd (RConst c) b
 
--- | Remove the first occurrence of an element from a list.
-removeFirstObj :: Eq a => a -> [a] -> Maybe [a]
-removeFirstObj _ [] = Nothing
-removeFirstObj x (y : ys)
-  | x == y = Just ys
-  | otherwise = (y :) <$> removeFirstObj x ys
+-- | Split a factor into its base and positive integer exponent when possible.
+factorPower :: Object REX -> (Object REX, Integer)
+factorPower (RPow b (RConst c))
+  | Just n <- integerValueRN c, n > 0 = (b, n)
+factorPower e = (e, 1)
 
--- | Split two factor lists into their common factors and the two remainders.
-commonFactorLists :: [Object REX] -> [Object REX] -> ([Object REX], [Object REX], [Object REX])
-commonFactorLists [] ys = ([], [], ys)
-commonFactorLists xs [] = ([], xs, [])
-commonFactorLists (x : xs) ys = case removeFirstObj x ys of
-  Just ys' ->
-    let (cs, xs', ys'') = commonFactorLists xs ys'
-     in (x : cs, xs', ys'')
-  Nothing ->
-    let (cs, xs', ys'') = commonFactorLists xs ys
-     in (cs, x : xs', ys'')
+mergePowerFactors :: [(Object REX, Integer)] -> [(Object REX, Integer)]
+mergePowerFactors = foldr add []
+  where
+    add (b, n) [] = [(b, n)]
+    add (b, n) ((b', m) : rest)
+      | b == b' = (b', n + m) : rest
+      | otherwise = (b', m) : add (b, n) rest
+
+removePowerFactor :: Object REX -> [(Object REX, Integer)] -> Maybe (Integer, [(Object REX, Integer)])
+removePowerFactor _ [] = Nothing
+removePowerFactor b ((b', n) : rest)
+  | b == b' = Just (n, rest)
+  | otherwise = do
+      (m, rest') <- removePowerFactor b rest
+      pure (m, (b', n) : rest')
+
+buildPowerFactor :: Object REX -> Integer -> Object REX
+buildPowerFactor b 1 = b
+buildPowerFactor b n = RPow b (RConst (In n))
+
+-- | Split two power-factor lists into their common factors and remainders.
+commonPowerLists :: [(Object REX, Integer)] -> [(Object REX, Integer)] -> ([Object REX], [Object REX], [Object REX])
+commonPowerLists = go
+  where
+    go [] ys = ([], [], map (uncurry buildPowerFactor) ys)
+    go xs [] = ([], map (uncurry buildPowerFactor) xs, [])
+    go ((b, n) : xs) ys = case removePowerFactor b ys of
+      Nothing ->
+        let (cs, r1, r2) = go xs ys
+         in (cs, buildPowerFactor b n : r1, r2)
+      Just (m, ys') ->
+        let k = min n m
+            xrest = if n > k then [buildPowerFactor b (n - k)] else []
+            yrest = if m > k then [buildPowerFactor b (m - k)] else []
+            (cs, r1, r2) = go xs ys'
+         in (buildPowerFactor b k : cs, xrest ++ r1, yrest ++ r2)
 
 -- | Factor a common coefficient or common base out of two unlike summands.
 factorSum :: RealNumber -> Object REX -> RealNumber -> Object REX -> Maybe (Object REX)
@@ -231,7 +260,10 @@ factorSum c1 b1 c2 b2
   | isMinusOneRN coeff = Just (negateProd (productOf (common ++ [inner])))
   | otherwise = Just (productOf (coeffFactor ++ common ++ [inner]))
   where
-    (common, r1, r2) = commonFactorLists (productFactors b1) (productFactors b2)
+    (common, r1, r2) =
+      commonPowerLists
+        (mergePowerFactors (map factorPower (productFactors b1)))
+        (mergePowerFactors (map factorPower (productFactors b2)))
     opposite = c2 == negRN c1
     coeff
       | c1 == c2 = c1
@@ -243,6 +275,29 @@ factorSum c1 b1 c2 b2
       | otherwise = c2
     coeffFactor = if isOneRN coeff then [] else [RConst coeff]
     inner = combineSum (buildCoeffTerm (productOf r1) effC1) (buildCoeffTerm (productOf r2) effC2)
+
+-- | If an expression is @f(x)^2@, return @x@.
+squareArg :: BuiltinFunction -> Object REX -> Maybe (Object REX)
+squareArg fun (RPow (RApp f x) (RConst p))
+  | f == fun && isTwoRN p = Just x
+squareArg _ _ = Nothing
+
+-- | Recognize @c*sin(x)^2 + c*cos(x)^2 = c@ in either order.
+pythagorean :: RealNumber -> Object REX -> RealNumber -> Object REX -> Maybe (Object REX)
+pythagorean c1 b1 c2 b2
+  | c1 == c2, Just x <- squareArg Sin b1, Just y <- squareArg Cos b2, x == y =
+      Just (RConst c1)
+  | c1 == c2, Just y <- squareArg Cos b1, Just x <- squareArg Sin b2, x == y =
+      Just (RConst c1)
+  | otherwise = Nothing
+
+-- | Combine two terms with the same denominator: @a/d + b/d = (a+b)/d@.
+commonDenominator :: RealNumber -> Object REX -> RealNumber -> Object REX -> Maybe (Object REX)
+commonDenominator c1 b1 c2 b2 = case (b1, b2) of
+  (RDiv n1 d1, RDiv n2 d2) | d1 == d2 ->
+    let n = combineSum (buildCoeffTerm n1 c1) (buildCoeffTerm n2 c2)
+     in Just (if isZeroObj n then RConst (In 0) else RDiv n d1)
+  _ -> Nothing
 
 -- | Simplify an expression in canonical order.
 preEval :: Object REX -> Result (Object REX)
@@ -285,6 +340,9 @@ preEval (RDiv e1 e2) = do
     _ | isZeroObj f1 -> Content (RConst (In 0))
     (RNeg a, RNeg b) -> preEval (RDiv a b)
     (a, RNeg b) -> preEval (RDiv (RNeg a) b)
+    (RApp Exp a, RApp Exp b) -> preEval (RApp Exp (RSum a (RNeg b)))
+    (RApp Sin a, RApp Cos b) | a == b -> Content (RApp Tan a)
+    (RApp Cos a, RApp Sin b) | a == b -> Content (RApp Cot a)
     _ | f1 == f2 -> Content (RConst (In 1))
     _ ->
       let ns = productFactors f1
@@ -310,9 +368,11 @@ preEval (RLog e1 e2) = do
     _ | not (isValidLogBase f1) -> Content (RLog f1 f2)
     _ | isOneObj f2 -> Content (RConst (In 0))
     _ | f1 == f2 -> Content (RConst (In 1))
-    _ -> case splitPow f2 of
-      (b, p) | b == f1 -> Content p
-      _ -> Content (RLog f1 f2)
+    _ -> case f2 of
+      RDiv (RConst c) x | isOneRN c -> preEval (RNeg (RLog f1 x))
+      _ -> case splitPow f2 of
+        (b, p) | b == f1 -> Content p
+        _ -> Content (RLog f1 f2)
 preEval (RPow e1 e2) = do
   f1 <- preEval e1
   f2 <- preEval e2
@@ -351,6 +411,8 @@ combineSum e1 e2
   | isZeroObj e1 = e2
   | isZeroObj e2 = e1
   | b1 == b2 = buildCoeffTerm b1 (addRN c1 c2)
+  | Just e <- pythagorean c1 b1 c2 b2 = e
+  | Just e <- commonDenominator c1 b1 c2 b2 = e
   | otherwise = case factorSum c1 b1 c2 b2 of
       Just e -> e
       Nothing -> RSum e1 e2
@@ -394,6 +456,13 @@ combineProd e1 e2
       (a, RNeg b) -> negateProd <$> combineProd a b
       (RConst c, b) | isMinusOneRN c -> Content (negateProd b)
       (a, RConst c) | isMinusOneRN c -> Content (negateProd a)
+      (RApp Exp a, RApp Exp b) -> preEval (RApp Exp (RSum a b))
+      (RApp Tan a, RApp Cot b) | a == b -> Content (RConst (In 1))
+      (RApp Cot a, RApp Tan b) | a == b -> Content (RConst (In 1))
+      (RApp Sin a, RApp Cot b) | a == b -> preEval (RApp Cos a)
+      (RApp Cot a, RApp Sin b) | a == b -> preEval (RApp Cos a)
+      (RApp Cos a, RApp Tan b) | a == b -> preEval (RApp Sin a)
+      (RApp Tan a, RApp Cos b) | a == b -> preEval (RApp Sin a)
       _ -> case (splitPow e1, splitPow e2) of
         ((b1, p1), (b2, p2))
           | b1 == b2 -> buildPow b1 <$> preEval (RSum p1 p2)

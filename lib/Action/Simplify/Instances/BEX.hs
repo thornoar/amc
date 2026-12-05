@@ -80,6 +80,18 @@ removeFirst x (y : ys)
   | x == y = Just ys
   | otherwise = (y :) <$> removeFirst x ys
 
+-- | Split two lists into their common elements and the two remainders.
+commonOperands :: Eq a => [a] -> [a] -> ([a], [a], [a])
+commonOperands = go []
+  where
+    go cs [] ys = (reverse cs, [], ys)
+    go cs xs [] = (reverse cs, xs, [])
+    go cs (x : xs) ys = case removeFirst x ys of
+      Just ys' -> go (x : cs) xs ys'
+      Nothing ->
+        let (cs', xs', ys'') = go cs xs ys
+         in (cs', x : xs', ys'')
+
 -- | Apply absorption to an AND whose second operand is an OR:
 -- @x ∧ (x ∨ y) = x@ and @x ∧ (¬x ∨ y) = x ∧ y@.
 absorbAnd :: Object BEX -> Object BEX -> Maybe (Object BEX)
@@ -103,6 +115,26 @@ absorbOr e (BAnd e1 e2) =
           Just cs' -> Just (BOr e (andOf cs'))
           Nothing -> Nothing
 absorbOr _ _ = Nothing
+
+-- | Factor a common disjunct out of an AND of ORs:
+-- @(a ∨ x) ∧ (a ∨ y) = a ∨ (x ∧ y)@.
+factorOrsInAnd :: Object BEX -> Object BEX -> Maybe (Object BEX)
+factorOrsInAnd e1@(BOr _ _) e2@(BOr _ _) =
+  let (common, r1, r2) = commonOperands (orOperands e1) (orOperands e2)
+   in if null common
+        then Nothing
+        else Just (orOf (common ++ [BAnd (orOf r1) (orOf r2)]))
+factorOrsInAnd _ _ = Nothing
+
+-- | Factor a common conjunct out of an OR of ANDs:
+-- @(a ∧ x) ∨ (a ∧ y) = a ∧ (x ∨ y)@.
+factorAndsInOr :: Object BEX -> Object BEX -> Maybe (Object BEX)
+factorAndsInOr e1@(BAnd _ _) e2@(BAnd _ _) =
+  let (common, r1, r2) = commonOperands (andOperands e1) (andOperands e2)
+   in if null common
+        then Nothing
+        else Just (andOf (common ++ [BOr (andOf r1) (andOf r2)]))
+factorAndsInOr _ _ = Nothing
 
 -- | Simplifications for an implication whose operands are not constants.
 implicationAbsorption :: Object BEX -> Object BEX -> Maybe (Object BEX)
@@ -207,11 +239,13 @@ combineAnd e1 e2
   | otherwise = case (e1, e2) of
       (BNot a, b) | a == b -> Content (BConst False)
       (a, BNot b) | a == b -> Content (BConst False)
-      _ -> case absorbAnd e1 e2 of
-        Just r -> Content r
-        Nothing -> case absorbAnd e2 e1 of
+      _ -> case factorOrsInAnd e1 e2 of
+        Just r -> preEval r
+        Nothing -> case absorbAnd e1 e2 of
           Just r -> Content r
-          Nothing -> Content (BAnd e1 e2)
+          Nothing -> case absorbAnd e2 e1 of
+            Just r -> Content r
+            Nothing -> Content (BAnd e1 e2)
 
 combineOr :: Object BEX -> Object BEX -> Result (Object BEX)
 combineOr e1 e2
@@ -222,11 +256,13 @@ combineOr e1 e2
   | otherwise = case (e1, e2) of
       (BNot a, b) | a == b -> Content (BConst True)
       (a, BNot b) | a == b -> Content (BConst True)
-      _ -> case absorbOr e1 e2 of
-        Just r -> Content r
-        Nothing -> case absorbOr e2 e1 of
+      _ -> case factorAndsInOr e1 e2 of
+        Just r -> preEval r
+        Nothing -> case absorbOr e1 e2 of
           Just r -> Content r
-          Nothing -> Content (BOr e1 e2)
+          Nothing -> case absorbOr e2 e1 of
+            Just r -> Content r
+            Nothing -> Content (BOr e1 e2)
 
 combineXor :: Object BEX -> Object BEX -> Result (Object BEX)
 combineXor e1 e2
