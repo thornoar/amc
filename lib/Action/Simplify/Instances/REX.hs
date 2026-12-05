@@ -46,6 +46,16 @@ isNumericRN (In _) = True
 isNumericRN (Dbl _) = True
 isNumericRN _ = False
 
+-- | Read a numeric constant as an integer, when it has an exact integer value.
+integerValueRN :: RealNumber -> Maybe Integer
+integerValueRN (In n) = Just n
+integerValueRN (Dbl d)
+  | d == fromIntegral n = Just n
+  | otherwise = Nothing
+  where
+    n = round d :: Integer
+integerValueRN _ = Nothing
+
 divRN :: RealNumber -> RealNumber -> Result RealNumber
 divRN _ d | isZeroRN d = Error "division by zero"
 divRN (In a) (In b)
@@ -194,6 +204,46 @@ buildCoeffTerm b c | isMinusOneRN c = negateProd b
 buildCoeffTerm b c | isOneObj b = RConst c
 buildCoeffTerm b c = RProd (RConst c) b
 
+-- | Remove the first occurrence of an element from a list.
+removeFirstObj :: Eq a => a -> [a] -> Maybe [a]
+removeFirstObj _ [] = Nothing
+removeFirstObj x (y : ys)
+  | x == y = Just ys
+  | otherwise = (y :) <$> removeFirstObj x ys
+
+-- | Split two factor lists into their common factors and the two remainders.
+commonFactorLists :: [Object REX] -> [Object REX] -> ([Object REX], [Object REX], [Object REX])
+commonFactorLists [] ys = ([], [], ys)
+commonFactorLists xs [] = ([], xs, [])
+commonFactorLists (x : xs) ys = case removeFirstObj x ys of
+  Just ys' ->
+    let (cs, xs', ys'') = commonFactorLists xs ys'
+     in (x : cs, xs', ys'')
+  Nothing ->
+    let (cs, xs', ys'') = commonFactorLists xs ys
+     in (cs, x : xs', ys'')
+
+-- | Factor a common coefficient or common base out of two unlike summands.
+factorSum :: RealNumber -> Object REX -> RealNumber -> Object REX -> Maybe (Object REX)
+factorSum c1 b1 c2 b2
+  | null common && isOneRN coeff = Nothing
+  | isZeroObj inner = Just (RConst (In 0))
+  | isMinusOneRN coeff = Just (negateProd (productOf (common ++ [inner])))
+  | otherwise = Just (productOf (coeffFactor ++ common ++ [inner]))
+  where
+    (common, r1, r2) = commonFactorLists (productFactors b1) (productFactors b2)
+    opposite = c2 == negRN c1
+    coeff
+      | c1 == c2 = c1
+      | opposite = c1
+      | otherwise = In 1
+    effC1 = if isOneRN coeff then c1 else In 1
+    effC2
+      | not (isOneRN coeff) = if opposite then In (-1) else In 1
+      | otherwise = c2
+    coeffFactor = if isOneRN coeff then [] else [RConst coeff]
+    inner = combineSum (buildCoeffTerm (productOf r1) effC1) (buildCoeffTerm (productOf r2) effC2)
+
 -- | Simplify an expression in canonical order.
 preEval :: Object REX -> Result (Object REX)
 preEval (RConst v) = Content (RConst v)
@@ -273,6 +323,11 @@ preEval (RPow e1 e2) = do
     (_, RConst c) | isZeroRN c -> Content (RConst (In 1))
     (_, RConst c) | isOneRN c -> Content f1
     (RConst b, RApp Ln x) | b == E -> Content x
+    (RNeg b, RConst c)
+      | Just n <- integerValueRN c ->
+          if even n
+            then preEval (RPow b f2)
+            else preEval (RNeg (RPow b f2))
     (RPow b p, _) -> preEval (RPow b (RProd p f2))
     _ -> Content (RPow f1 f2)
 preEval (RApp fun e) = preEval e >>= \e' -> case e' of
@@ -282,6 +337,12 @@ preEval (RApp fun e) = preEval e >>= \e' -> case e' of
   RPow (RConst b) p | fun == Ln && b == E -> Content p
   RApp Exp x | fun == Ln -> Content x
   RApp Ln x | fun == Exp -> Content x
+  RDiv (RConst c) x | fun == Ln && isOneRN c ->
+    preEval (RNeg (RApp Ln x))
+  RNeg x
+    | fun == Sin || fun == Tan || fun == Cot ->
+        preEval (RNeg (RApp fun x))
+    | fun == Cos -> preEval (RApp fun x)
   _ -> Content (RApp fun e')
 
 -- | Take two summands and combine them as appropriate.
@@ -290,7 +351,9 @@ combineSum e1 e2
   | isZeroObj e1 = e2
   | isZeroObj e2 = e1
   | b1 == b2 = buildCoeffTerm b1 (addRN c1 c2)
-  | otherwise = RSum e1 e2
+  | otherwise = case factorSum c1 b1 c2 b2 of
+      Just e -> e
+      Nothing -> RSum e1 e2
   where
     (c1, b1) = splitCoeff e1
     (c2, b2) = splitCoeff e2

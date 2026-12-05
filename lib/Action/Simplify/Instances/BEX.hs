@@ -12,6 +12,7 @@ simplifyResult = preEval <=< rearrange
 rearrange :: Object BEX -> Result (Object BEX)
 rearrange (BConst v) = Content (BConst v)
 rearrange (BVar name) = Content (BVar name)
+rearrange (BNot (BEquiv e1 e2)) = BXor <$> simplifyResult e1 <*> simplifyResult e2
 rearrange (BNot e) = BNot <$> simplifyResult e
 rearrange (BAnd e1 e2) = do
   es <- conjuncts (BAnd e1 e2)
@@ -42,8 +43,7 @@ operandKey (BConst True) = (0, "1")
 operandKey (BConst False) = (0, "0")
 operandKey (BVar name) = (1, name)
 operandKey (BNot (BVar name)) = (1, '¬' : name)
-operandKey (BNot e) = (2, show e)
-operandKey _ = (2, "")
+operandKey e = (2, show e)
 
 isTrue :: Object BEX -> Bool
 isTrue (BConst True) = True
@@ -53,15 +53,90 @@ isFalse :: Object BEX -> Bool
 isFalse (BConst False) = True
 isFalse _ = False
 
+-- | Negate an expression, cancelling a double negation.
+complement :: Object BEX -> Object BEX
+complement (BNot e) = e
+complement e = BNot e
+
+orOperands :: Object BEX -> [Object BEX]
+orOperands (BOr e1 e2) = orOperands e1 ++ orOperands e2
+orOperands e = [e]
+
+andOperands :: Object BEX -> [Object BEX]
+andOperands (BAnd e1 e2) = andOperands e1 ++ andOperands e2
+andOperands e = [e]
+
+orOf :: [Object BEX] -> Object BEX
+orOf [] = BConst False
+orOf es = foldr1 BOr es
+
+andOf :: [Object BEX] -> Object BEX
+andOf [] = BConst True
+andOf es = foldr1 BAnd es
+
+removeFirst :: Eq a => a -> [a] -> Maybe [a]
+removeFirst _ [] = Nothing
+removeFirst x (y : ys)
+  | x == y = Just ys
+  | otherwise = (y :) <$> removeFirst x ys
+
+-- | Apply absorption to an AND whose second operand is an OR:
+-- @x ∧ (x ∨ y) = x@ and @x ∧ (¬x ∨ y) = x ∧ y@.
+absorbAnd :: Object BEX -> Object BEX -> Maybe (Object BEX)
+absorbAnd e (BOr e1 e2) =
+  let ds = orOperands (BOr e1 e2)
+   in if e `elem` ds
+        then Just e
+        else case removeFirst (complement e) ds of
+          Just ds' -> Just (BAnd e (orOf ds'))
+          Nothing -> Nothing
+absorbAnd _ _ = Nothing
+
+-- | Apply absorption to an OR whose second operand is an AND:
+-- @x ∨ (x ∧ y) = x@ and @x ∨ (¬x ∧ y) = x ∨ y@.
+absorbOr :: Object BEX -> Object BEX -> Maybe (Object BEX)
+absorbOr e (BAnd e1 e2) =
+  let cs = andOperands (BAnd e1 e2)
+   in if e `elem` cs
+        then Just e
+        else case removeFirst (complement e) cs of
+          Just cs' -> Just (BOr e (andOf cs'))
+          Nothing -> Nothing
+absorbOr _ _ = Nothing
+
+-- | Simplifications for an implication whose operands are not constants.
+implicationAbsorption :: Object BEX -> Object BEX -> Maybe (Object BEX)
+implicationAbsorption e1 e2 = case e1 of
+  BAnd _ _ | e2 `elem` andOperands e1 -> Just (BConst True)
+  BOr _ _ | e2 `elem` orOperands e1 ->
+    Just (BImpl (orOf (removeEq e2 (orOperands e1))) e2)
+  _ -> case e2 of
+    BOr _ _ | e1 `elem` orOperands e2 -> Just (BConst True)
+    BAnd _ _ | e1 `elem` andOperands e2 ->
+      Just (BImpl e1 (andOf (removeEq e1 (andOperands e2))))
+    _ -> Nothing
+  where
+    removeEq x xs = maybe xs id (removeFirst x xs)
+
 preEval :: Object BEX -> Result (Object BEX)
 preEval (BConst v) = Content (BConst v)
 preEval (BVar name) = Content (BVar name)
 preEval (BNot (BNot e)) = preEval e
+preEval (BNot (BEquiv a b)) = do
+  fa <- preEval a
+  fb <- preEval b
+  combineXor fa fb
 preEval (BNot e) = do
   e' <- preEval e
   case e' of
     BConst True -> Content (BConst False)
     BConst False -> Content (BConst True)
+    BNot e'' -> preEval e''
+    BAnd a b -> preEval (BOr (BNot a) (BNot b))
+    BOr a b -> preEval (BAnd (BNot a) (BNot b))
+    BImpl a b -> preEval (BAnd a (BNot b))
+    BEquiv a b -> Content (BXor a b)
+    BXor a b -> Content (BEquiv a b)
     e'' -> Content (BNot e'')
 preEval (BAnd e1 e2) = do
   f1 <- preEval e1
@@ -104,9 +179,11 @@ preEval (BImpl e1 e2) = do
     (BConst True, e) -> Content e
     (e, BConst False) -> preEval (BNot e)
     (e1', e2') | e1' == e2' -> Content (BConst True)
-    (BNot a, b) | a == b -> Content (BConst True)
-    (a, BNot b) | a == b -> Content (BConst True)
-    _ -> Content (BOr (BNot f1) f2)
+    (BNot a, b) | a == b -> Content f2
+    (a, BNot b) | a == b -> preEval (BNot a)
+    _ -> case implicationAbsorption f1 f2 of
+      Just r -> preEval r
+      Nothing -> preEval (BOr (BNot f1) f2)
 preEval (BEquiv e1 e2) = do
   f1 <- preEval e1
   f2 <- preEval e2
@@ -119,7 +196,7 @@ preEval (BEquiv e1 e2) = do
     (e1', e2') | e1' == e2' -> Content (BConst True)
     (BNot a, b) | a == b -> Content (BConst False)
     (a, BNot b) | a == b -> Content (BConst False)
-    _ -> Content (BAnd (BOr (BNot f1) f2) (BOr f1 (BNot f2)))
+    _ -> preEval (BAnd (BOr (BNot f1) f2) (BOr f1 (BNot f2)))
 
 combineAnd :: Object BEX -> Object BEX -> Result (Object BEX)
 combineAnd e1 e2
@@ -130,7 +207,11 @@ combineAnd e1 e2
   | otherwise = case (e1, e2) of
       (BNot a, b) | a == b -> Content (BConst False)
       (a, BNot b) | a == b -> Content (BConst False)
-      _ -> Content (BAnd e1 e2)
+      _ -> case absorbAnd e1 e2 of
+        Just r -> Content r
+        Nothing -> case absorbAnd e2 e1 of
+          Just r -> Content r
+          Nothing -> Content (BAnd e1 e2)
 
 combineOr :: Object BEX -> Object BEX -> Result (Object BEX)
 combineOr e1 e2
@@ -141,7 +222,11 @@ combineOr e1 e2
   | otherwise = case (e1, e2) of
       (BNot a, b) | a == b -> Content (BConst True)
       (a, BNot b) | a == b -> Content (BConst True)
-      _ -> Content (BOr e1 e2)
+      _ -> case absorbOr e1 e2 of
+        Just r -> Content r
+        Nothing -> case absorbOr e2 e1 of
+          Just r -> Content r
+          Nothing -> Content (BOr e1 e2)
 
 combineXor :: Object BEX -> Object BEX -> Result (Object BEX)
 combineXor e1 e2
@@ -157,4 +242,5 @@ combineXor e1 e2
   | otherwise = case (e1, e2) of
       (BNot a, b) | a == b -> Content (BConst True)
       (a, BNot b) | a == b -> Content (BConst True)
+      (BNot a, BNot b) -> combineXor a b
       _ -> Content (BXor e1 e2)

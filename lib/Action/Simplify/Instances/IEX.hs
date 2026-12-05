@@ -87,6 +87,43 @@ buildCoeffTerm b (-1) = negateProd b
 buildCoeffTerm b c | b == IConst 1 = IConst c
 buildCoeffTerm b c = IProd (IConst c) b
 
+-- | Remove the first occurrence of an element from a list.
+removeFirstObj :: Eq a => a -> [a] -> Maybe [a]
+removeFirstObj _ [] = Nothing
+removeFirstObj x (y : ys)
+  | x == y = Just ys
+  | otherwise = (y :) <$> removeFirstObj x ys
+
+-- | Split two factor lists into their common factors and the two remainders.
+commonFactorLists :: [Object IEX] -> [Object IEX] -> ([Object IEX], [Object IEX], [Object IEX])
+commonFactorLists [] ys = ([], [], ys)
+commonFactorLists xs [] = ([], xs, [])
+commonFactorLists (x : xs) ys = case removeFirstObj x ys of
+  Just ys' ->
+    let (cs, xs', ys'') = commonFactorLists xs ys'
+     in (x : cs, xs', ys'')
+  Nothing ->
+    let (cs, xs', ys'') = commonFactorLists xs ys
+     in (cs, x : xs', ys'')
+
+-- | Factor a common coefficient or common base out of two unlike summands.
+factorSum :: Integer -> Object IEX -> Integer -> Object IEX -> Maybe (Object IEX)
+factorSum c1 b1 c2 b2
+  | c1 == 0 || c2 == 0 = Nothing
+  | null common && coeff == 1 = Nothing
+  | null common && coeff == -1 = Nothing
+  | inner == IConst 0 = Just (IConst 0)
+  | coeff == -1 = Just (negateProd (productOf (common ++ [inner])))
+  | otherwise = Just (productOf (IConst coeff : common ++ [inner]))
+  where
+    (common, r1, r2) = commonFactorLists (productFactors b1) (productFactors b2)
+    coeff
+      | c1 < 0 && c2 < 0 = negate (gcd c1 c2)
+      | otherwise = gcd c1 c2
+    q1 = c1 `div` coeff
+    q2 = c2 `div` coeff
+    inner = combineSum (buildCoeffTerm (productOf r1) q1) (buildCoeffTerm (productOf r2) q2)
+
 -- | Simplify an integer expression in canonical order
 preEval :: Object IEX -> Object IEX
 preEval (IConst v) = IConst v
@@ -140,11 +177,13 @@ preEval (IDiv e1 e2) = case (preEval e1, preEval e2) of
 preEval (IMod e1 e2) = case (preEval e1, preEval e2) of
   (IConst c1, IConst c2)
     | c2 /= 0 -> IConst (mod c1 c2)
+  (IMod a b, c) | b == c -> IMod a b
   (f1, f2)
     | f2 == IConst 0 -> IMod f1 f2
     | f2 == IConst 1 || f2 == IConst (-1) -> IConst 0
     | f1 == IConst 0 -> IConst 0
     | f1 == f2 -> IConst 0
+    | f2 `elem` productFactors f1 -> IConst 0
     | otherwise -> IMod f1 f2
 preEval (IPow e1 e2) = case (preEval e1, preEval e2) of
   (IConst c1, IConst c2)
@@ -152,6 +191,11 @@ preEval (IPow e1 e2) = case (preEval e1, preEval e2) of
   (IConst 1, _) -> IConst 1
   (_, IConst 0) -> IConst 1
   (f1, IConst 1) -> f1
+  (INeg b, IConst n)
+    | n >= 0 ->
+        if even n
+          then preEval (IPow b (IConst n))
+          else preEval (INeg (IPow b (IConst n)))
   (IPow b p, f2) -> preEval (IPow b (IProd p f2))
   (f1, f2) -> IPow f1 f2
 -- preEval _ = undefined
@@ -162,7 +206,9 @@ combineSum e1 e2
   | e1 == IConst 0 = e2
   | e2 == IConst 0 = e1
   | b1 == b2 = buildCoeffTerm b1 (c1 + c2)
-  | otherwise = combineSumFactors e1 e2
+  | otherwise = case factorSum c1 b1 c2 b2 of
+      Just e -> e
+      Nothing -> combineSumFactors e1 e2
   where
     (c1, b1) = splitCoeff e1
     (c2, b2) = splitCoeff e2
